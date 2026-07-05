@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "vuln-web-app",
+      "runtimeExecutable": "uv",
+      "runtimeArgs": ["run", "backend/app/main.py"],
+      "port": 3001
+    }
+  ]
+}

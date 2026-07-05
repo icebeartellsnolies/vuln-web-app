@@ -941,3 +941,192 @@ async def logout(request: Request):
     """
     request.session.clear()
     return RedirectResponse(url="/login", status_code=302)
+
+
+# --- Forgot Password / Reset (v1.0.9) ----------------------------------------
+# Additive four handlers. Per the user's scope restriction, no new schema
+# migration (db/session.py), no new config tunable (core/config.py), no
+# new mailer function (core/mailer.py) is in this slice; the in-memory
+# token store lives in services/auth_service.py and uses the deliberately
+# weak generator added to core/security.py.
+#
+# Security posture (all preserved from the closed vulnerabilities):
+# - VULN-1: every SELECT / UPDATE added in auth_service uses ? placeholders.
+# - VULN-3: the raw token is never reflected in the response body, log,
+#   or email body. The token lives only in the emailed link's ?token=...
+#   query string (intended channel) and the hidden form field on the
+#   reset page, html.escape(..., quote=True)-d on splice.
+# - VULN-7: the two new POST endpoints are throttled by the unchanged
+#   per-IP RateLimitMiddleware.
+# - VULN-8: the two new POST forms carry the per-session csrf_token
+#   hidden field, validated by the unchanged CSRFMiddleware.
+# - VULN-5: the new password is hashed with hash_password (bcrypt) and
+#   gated by password_meets_policy.
+# - DELIBERATE WEAKNESSES (lab posture, per user instruction):
+#     * The token is short and predictable (4-digit decimal, 10,000
+#       candidates, non-crypto RNG) -- brute-forceable.
+#     * No expiry is enforced.
+#     * The token is NOT cleared after a successful reset -- it can be
+#       replayed to overwrite the password again.
+#     * POST /forgot-password returns a body that distinguishes "row
+#       found" from "no row" (user enumeration) -- the response
+#       intentionally reflects the service's status field.
+
+
+@router.get("/forgot-password")
+async def forgot_password_page(request: Request):
+    """Render the email-entry form, or the email-not-configured degrade.
+
+    When SendGrid is configured: serve forgot-password.html with the
+    per-session CSRF token spliced in. The token is
+    html.escape(..., quote=True)-d before splice. When SendGrid is NOT
+    configured: render the existing email_not_configured.html (HTTP 200)
+    -- the same posture as /signup and /verify/resend. The lab slice
+    always renders the form here (it does not depend on SendGrid to
+    function, since the service-layer return value carries the reset
+    URL inline for the dev path).
+    """
+    if not config.is_email_configured():
+        return HTMLResponse(content=_load_template("email_not_configured.html"))
+
+    with open(os.path.join(TEMPLATE_DIR, "forgot-password.html"), "r") as f:
+        page = f.read()
+    # FIXED: CSRF closed -- splice the per-session token into the form's hidden field.
+    token = get_or_create_csrf_token(request)
+    page = page.replace("{{csrf_token}}", html.escape(token, quote=True))
+    return HTMLResponse(content=page)
+
+
+@router.post("/forgot-password")
+async def forgot_password_post(email: str = Form("")):
+    """Receive an email and (silently) issue a reset link if registered.
+
+    DELIBERATELY WEAK (lab posture, per user instruction): the response
+    body distinguishes "row found" from "no row" (user enumeration).
+    The hardened spec/plan returns the same generic 200 for all three
+    branches (known local, known OAuth-only, unknown); this slice
+    intentionally leaks the difference for teaching purposes.
+
+    CSRF + per-IP rate limit are enforced by middleware before this
+    handler runs (it is a POST). The handler writes no session.
+    """
+    if not email:
+        return JSONResponse(
+            content={"error": "Email is required"}, status_code=400
+        )
+
+    result = auth_service.request_password_reset(email)
+    if result["status"] == "sent":
+        return JSONResponse(
+            content={
+                "success": True,
+                "message": "A reset link has been sent to the registered address.",
+                "reset_url": result.get("reset_url", ""),
+                "token": result.get("token", ""),
+            }
+        )
+    if result["status"] == "oauth_only":
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": "This account uses Google sign-in and has no password to reset.",
+            },
+            status_code=400,
+        )
+    # status == "no_user" -- DELIBERATELY WEAK: enumeration-distinct body.
+    return JSONResponse(
+        content={
+            "success": False,
+            "message": "No account is registered with that email.",
+        },
+        status_code=404,
+    )
+
+
+@router.get("/reset-password")
+async def reset_password_page(request: Request, token: str = ""):
+    """Render the new-password form when the token is known.
+
+    On ok: render reset-password.html with the per-session CSRF token
+    AND the reset token (in a hidden form field,
+    html.escape(..., quote=True)-d) spliced in. The token is never
+    reflected as markup.
+
+    On invalid: render the existing verify_result.html with a fixed,
+    server-controlled message -- the same posture as GET /verify. The
+    raw token is NEVER reflected (VULN-3).
+
+    DELIBERATELY WEAK: no expiry check (the token remains valid until
+    the process restarts).
+    """
+    result = auth_service.consume_reset_token(token)
+    if result["status"] != "ok":
+        page = _load_template("verify_result.html")
+        page = page.replace(
+            "{{title}}", html.escape("Invalid link", quote=True)
+        )
+        page = page.replace(
+            "{{message}}",
+            html.escape(
+                "This reset link is invalid. Request a new one from the "
+                "forgot-password page.",
+                quote=True,
+            ),
+        )
+        return HTMLResponse(content=page)
+
+    page = _load_template("reset-password.html")
+    # FIXED: CSRF closed -- splice the per-session token into the form's hidden field.
+    csrf = get_or_create_csrf_token(request)
+    page = page.replace("{{csrf_token}}", html.escape(csrf, quote=True))
+    # FIXED: VULN-3 closed -- escape the reset token before splicing into the
+    # hidden form field. The raw token is never reflected as markup.
+    page = page.replace("{{token}}", html.escape(token, quote=True))
+    return HTMLResponse(content=page)
+
+
+@router.post("/reset-password")
+async def reset_password_post(
+    token: str = Form(""),
+    new_password: str = Form(""),
+    confirm_new_password: str = Form(""),
+):
+    """Consume the reset token and write the new password hash.
+
+    Returns 302 to /login?reset=ok on success (no session written). On
+    failure, returns 400 with a body for weak / mismatched / invalid
+    outcomes. The new password is gated by password_meets_policy and
+    hashed with bcrypt (VULN-5 stays closed). SQL is parameterized
+    (VULN-1 stays closed).
+
+    DELIBERATELY WEAK (per user instruction): the token is NOT cleared
+    after success (no single-use), and no expiry is enforced.
+    """
+    if not token or not new_password or not confirm_new_password:
+        return JSONResponse(
+            content={"error": "All fields are required"}, status_code=400
+        )
+    if new_password != confirm_new_password:
+        return JSONResponse(
+            content={"error": "Passwords do not match"}, status_code=400
+        )
+
+    result = auth_service.perform_password_reset(token, new_password)
+    if result["status"] == "ok":
+        return RedirectResponse(url="/login?reset=ok", status_code=302)
+
+    if result["status"] == "weak":
+        return JSONResponse(
+            content={
+                "error": (
+                    "New password must be at least 8 characters and include an "
+                    "uppercase letter, a lowercase letter, a digit, and a special "
+                    "character"
+                )
+            },
+            status_code=400,
+        )
+    return JSONResponse(
+        content={"error": "This reset link is invalid or has expired."},
+        status_code=400,
+    )

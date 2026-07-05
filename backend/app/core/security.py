@@ -10,6 +10,8 @@ hash_password() on signup to produce the stored hash, and verify_password()
 on login to check a candidate password against that stored hash.
 """
 
+import random
+
 import bcrypt
 
 # Work factor for bcrypt. 12 ~= ~250 ms per hash on modern hardware -- slow
@@ -46,3 +48,19 @@ def verify_password(plain: str, hashed: str) -> bool:
         return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
     except Exception:
         return False
+
+
+def generate_reset_token() -> str:
+    """Generate a password-reset token (Forgot Password / Reset, v1.0.9).
+
+    DELIBERATELY WEAK (lab posture): the token is a 4-digit decimal string
+    chosen with stdlib random.randint(1000, 9999). It is short enough to be
+    brute-forced (10^4 = 10,000 candidates), uses Python's non-cryptographic
+    default RNG, and provides no entropy beyond its digit count. The reset
+    flow is intentionally left weak here so students can practice guessing
+    a known, predictable token; the hardened version lives in the spec /
+    plan (secrets.token_urlsafe(32), single-use, time-bounded). Per the
+    user's instruction, this function is additive and does not modify the
+    existing bcrypt surface above.
+    """
+    return str(random.randint(1000, 9999))
