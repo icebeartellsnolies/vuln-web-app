@@ -428,6 +428,11 @@ a:hover {
     font-weight: 600;
 }
 
+.form-link-right {
+    text-align: right;
+    margin-top: 8px;
+}
+
 /* ============================
    Dashboard
    ============================ */
