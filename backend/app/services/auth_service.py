@@ -17,12 +17,13 @@ Closed vulnerabilities relevant to this file:
 
 import re
 import sqlite3
+import threading
 
 from starlette.requests import Request
 from fastapi.responses import RedirectResponse, HTMLResponse, JSONResponse
 
 from app.db.session import get_db
-from app.core import config
+from app.core import config, mailer
 from app.core.security import hash_password, verify_password, generate_reset_token
 from app.services import verification_service
 from app.services import lockout_service
@@ -512,14 +513,28 @@ def request_password_reset(email: str) -> dict:
         "username": row["username"],
         "email": email,
     }
-    # In a hardened version this would be a mailer.send_password_reset_email
-    # call (daemon-thread send). The lab skeleton returns the URL inline so
-    # the dev / test path can exercise the route without SendGrid.
+    reset_url = password_reset_url(token)
+
+    # Email the reset link via SendGrid (the SAME transport as verification/OTP;
+    # NOT SMTP). Fire-and-forget on a daemon thread so the POST response is not
+    # blocked by the SendGrid HTTPS call -- mirrors verification_service's signup
+    # send. The token is already stored above, so a slow/failed send never loses
+    # state. The mailer is fail-safe (logs + returns False on error), so the
+    # thread cannot crash the request.
+    threading.Thread(
+        target=mailer.send_password_reset_email,
+        args=(email, row["username"], reset_url),
+        daemon=True,
+    ).start()
+
+    # The URL/token are ALSO returned inline (deliberate lab dev-affordance, per
+    # the existing weak posture) so the flow still works even when SendGrid
+    # delivery fails -- e.g. before the From address is a verified sender.
     return {
         "status": "sent",
         "username": row["username"],
         "token": token,
-        "reset_url": password_reset_url(token),
+        "reset_url": reset_url,
     }
 
 
