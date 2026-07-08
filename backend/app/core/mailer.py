@@ -157,3 +157,47 @@ def send_otp_email(to_email: str, username: str, code: str) -> bool:
     if ok:
         logger.info("OTP email sent to %s", to_email)
     return ok
+
+
+def send_password_reset_email(to_email: str, username: str, reset_url: str) -> bool:
+    """Send the forgot-password reset link. Returns True on success, else False.
+
+    Delivered via SendGrid -- the SAME HTTPS transport as verification/OTP (no
+    SMTP). Same fail-safe contract as send_verification_email: never raises;
+    every failure path returns False so the forgot-password flow stays robust.
+    The username and the reset URL are html.escape()'d before entering the HTML
+    part (VULN-2 posture); the raw token lives only inside the emailed link
+    (its intended channel) and is never logged (VULN-3 posture).
+    """
+    if not config.is_sendgrid_configured():
+        # Same posture as verification/OTP: reset email is SendGrid-only.
+        logger.warning(
+            "SendGrid not configured; skipping password-reset email to %s", to_email
+        )
+        return False
+
+    # Output-encode the two attacker-influenced values before they enter HTML.
+    safe_username = html.escape(username or "", quote=True)
+    safe_url = html.escape(reset_url, quote=True)
+
+    subject = "Reset your password - Security Vulnerability Lab"
+    text_body = (
+        f"Hi {username},\n\n"
+        "We received a request to reset your password for the Security "
+        "Vulnerability Lab. Open the link below to choose a new password:\n\n"
+        f"{reset_url}\n\n"
+        "If you did not request a reset, you can safely ignore this email."
+    )
+    html_body = (
+        f"<p>Hi {safe_username},</p>"
+        "<p>We received a request to reset your password for the <strong>Security "
+        "Vulnerability Lab</strong>. Click the link below to choose a new "
+        "password:</p>"
+        f'<p><a href="{safe_url}">Reset my password</a></p>'
+        "<p>If you did not request a reset, you can safely ignore this email.</p>"
+    )
+
+    ok = _deliver(to_email, subject, text_body, html_body)
+    if ok:
+        logger.info("Password-reset email sent to %s", to_email)
+    return ok
